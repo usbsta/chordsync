@@ -105,6 +105,22 @@ export default function Player({ audioUrl, result }: Props) {
   // An empty stems object {} means Demucs was unavailable — treat as no stems
   const hasStemsFallback = !result.stems || Object.keys(result.stems).length === 0;
   const currentTime = hasStemsFallback ? fallbackTime : player.currentTime;
+
+  // Manual lyrics/chords offset (seconds), remembered per song. LRC files are
+  // community-made and can be off by ~0.5 s for a given recording.
+  const offsetKey = `chordsync-offset:${result.song?.artist ?? ""}|${result.song?.title ?? result.job_id}`;
+  const [lyricOffset, setLyricOffset] = useState(0);
+  useEffect(() => {
+    const saved = Number(localStorage.getItem(offsetKey));
+    if (Number.isFinite(saved)) setLyricOffset(saved);
+  }, [offsetKey]);
+  function nudgeOffset(delta: number) {
+    const next = Math.round((lyricOffset + delta) * 100) / 100;
+    setLyricOffset(next);
+    localStorage.setItem(offsetKey, String(next));
+  }
+  // Time used for lyrics and chords; the progress bar keeps the real time.
+  const syncTime = currentTime + lyricOffset;
   const duration    = hasStemsFallback ? audioDuration : player.duration;
   const playing     = hasStemsFallback ? fallbackPlaying : player.playing;
 
@@ -122,8 +138,11 @@ export default function Player({ audioUrl, result }: Props) {
     const audio = audioRef.current;
     if (!audio) return;
     const onTime     = () => setFallbackTime(audio.currentTime);
-    const onPlay     = () => setFallbackPlaying(true);
-    const onPause    = () => setFallbackPlaying(false);
+    // timeupdate fires only ~4x/s (250 ms steps on iOS): poll every frame while playing
+    let raf = 0;
+    const tick = () => { setFallbackTime(audio.currentTime); raf = requestAnimationFrame(tick); };
+    const onPlay     = () => { setFallbackPlaying(true); cancelAnimationFrame(raf); raf = requestAnimationFrame(tick); };
+    const onPause    = () => { setFallbackPlaying(false); cancelAnimationFrame(raf); };
     // Read duration from the audio element — result.duration may be absent or 0
     const onMetadata = () => { if (audio.duration > 0) setAudioDuration(audio.duration); };
     audio.addEventListener("timeupdate", onTime);
@@ -137,10 +156,11 @@ export default function Player({ audioUrl, result }: Props) {
       audio.removeEventListener("play", onPlay);
       audio.removeEventListener("pause", onPause);
       audio.removeEventListener("loadedmetadata", onMetadata);
+      cancelAnimationFrame(raf);
     };
   }, [hasStemsFallback]);
 
-  const lineIdx = getCurrentLineIndex(lines.current, currentTime);
+  const lineIdx = getCurrentLineIndex(lines.current, syncTime);
   useEffect(() => {
     activeLineRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [lineIdx]);
@@ -165,7 +185,7 @@ export default function Player({ audioUrl, result }: Props) {
     }
   }
 
-  const chord    = getCurrentChord(result.chords, currentTime);
+  const chord    = getCurrentChord(result.chords, syncTime);
   const progress = duration > 0 ? Math.min((currentTime / duration) * 100, 100) : 0;
 
   return (
@@ -233,7 +253,7 @@ export default function Player({ audioUrl, result }: Props) {
                       ${isActive ? "opacity-100 scale-100" : isPast ? "opacity-20 scale-95" : "opacity-25 scale-95"}`}
                   >
                     {line.words.map((aw, wi) => {
-                      const isActiveWord = isActive && currentTime >= aw.word.start && currentTime <= aw.word.end;
+                      const isActiveWord = isActive && syncTime >= aw.word.start && syncTime <= aw.word.end;
                       return (
                         <div key={wi} className="flex flex-col items-start gap-0.5">
                           <span className={`text-xs font-bold tracking-wide h-4 transition-colors ${
@@ -297,6 +317,13 @@ export default function Player({ audioUrl, result }: Props) {
 
           <span className="text-xs text-zinc-500 tabular-nums w-10 text-right">{formatTime(duration)}</span>
         </div>
+
+        {/* Lyrics sync nudge */}
+        <div className="flex items-center justify-center gap-3 text-xs text-zinc-400">
+          <button onClick={() => nudgeOffset(-0.25)} className="px-3 py-1.5 rounded-lg bg-zinc-800 active:bg-zinc-700">− Lyrics later</button>
+          <span className="tabular-nums w-16 text-center">{lyricOffset > 0 ? "+" : ""}{lyricOffset.toFixed(2)} s</span>
+          <button onClick={() => nudgeOffset(0.25)} className="px-3 py-1.5 rounded-lg bg-zinc-800 active:bg-zinc-700">Lyrics sooner +</button>
+        </div>
       </div>
 
       {/* ── Stem mixer ── */}
@@ -317,8 +344,8 @@ export default function Player({ audioUrl, result }: Props) {
           {result.chords
             .filter((_, i) => i === 0 || result.chords[i].chord !== result.chords[i - 1].chord)
             .map((event, i, arr) => {
-              const isActive = currentTime >= event.time &&
-                (i === arr.length - 1 || currentTime < arr[i + 1].time);
+              const isActive = syncTime >= event.time &&
+                (i === arr.length - 1 || syncTime < arr[i + 1].time);
               return (
                 <button
                   key={i}
