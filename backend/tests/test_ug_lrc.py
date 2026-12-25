@@ -60,7 +60,7 @@ def test_repeated_chorus_intro_and_timing(tmp_path):
 
 from services.chord_lookup import _match_chords_to_lyrics, _UG_CHORD_TAG
 from services.lyrics_lookup import consensus_lrc, lrc_problem
-from services.transcription import _chords_onto_words, _parse_lrc_lines
+from services.transcription import _chords_onto_words, parse_lrc_lines
 
 
 def test_extended_chord_names_are_kept():
@@ -90,7 +90,7 @@ def test_chord_line_outside_tab_with_repeat():
 
 def test_lrc_empty_line_does_not_swallow_the_next_one():
     lrc = "[00:10.00] First line here\n[00:14.84] \n[00:52.21] After the solo\n[00:20.00][01:00.00] Twice sung"
-    lines = _parse_lrc_lines(lrc, 90.0)
+    lines = parse_lrc_lines(lrc, 90.0)
     assert [(t, txt) for t, _, txt in lines] == [
         (10.0, "First line here"), (20.0, "Twice sung"), (52.21, "After the solo"), (60.0, "Twice sung")]
     assert lines[0][1] == 14.84  # the empty entry ends the line before the solo
@@ -129,3 +129,15 @@ def test_chord_anchor_never_squeezes_words(tmp_path):
     lrc = "[00:01.00] Intro words go\n[00:05.00] When you were here before\n[00:10.00] "
     words, _, _ = build_events_from_ug_and_lrc(parse_ug_chord_sheet(sheet), lrc, 11.0, chord_audio_path=path)
     assert min(w.end - w.start for w in words) >= 0.15
+
+
+def test_vocal_word_times_override_the_even_spread():
+    from services.transcription import parse_lrc
+    lrc = "[00:10.00] one two three four\n[00:14.00] next line"
+    plain = parse_lrc(lrc, 20.0)
+    timed = parse_lrc(lrc, 20.0, word_times={0: [10.4, 10.6, None, 12.0]})
+    assert [w.start for w in plain[:4]] == [10.0, 11.0, 12.0, 13.0]
+    starts = [w.start for w in timed[:4]]
+    assert starts[:2] == [10.4, 10.6] and starts[3] == 12.0
+    assert 10.6 < starts[2] < 12.0          # untimed word interpolated
+    assert timed[4].start == 14.0           # lines without vocal times keep the LRC

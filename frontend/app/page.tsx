@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import UploadZone from "@/components/UploadZone";
 import Player from "@/components/Player";
-import { submitJob, submitFromSearch, jobAudioUrl, pollJob } from "@/lib/api";
+import { submitJob, submitFromSearch, jobAudioUrl, pollJob, getCapabilities } from "@/lib/api";
 import type { JobResult } from "@/lib/types";
 
 type AppState = "idle" | "loading" | "done" | "error";
@@ -38,6 +38,20 @@ export default function HomePage() {
   const [title, setTitle]       = useState("");
   const [result, setResult]     = useState<JobResult | null>(null);
   const [audioUrl, setAudioUrl] = useState("");
+  // Precise sync: vocals separated + word timing on the server GPU (only shown if available)
+  const [canPreciseSync, setCanPreciseSync] = useState(false);
+  const [preciseSync, setPreciseSync]       = useState(false);
+
+  useEffect(() => {
+    getCapabilities().then((caps) => setCanPreciseSync(caps.precise_sync));
+    setPreciseSync(localStorage.getItem("chordsync:preciseSync") === "1");
+  }, []);
+
+  function togglePreciseSync(on: boolean) {
+    setPreciseSync(on);
+    localStorage.setItem("chordsync:preciseSync", on ? "1" : "0");
+  }
+  const usePrecise = canPreciseSync && preciseSync;
 
   async function runJob(jobId: string) {
     const job = await waitForJob(jobId, (msg, idx) => {
@@ -65,14 +79,14 @@ export default function HomePage() {
     setStatus(LOADING_STEPS[0].msg);
     setAudioUrl(URL.createObjectURL(file));
     try {
-      const jobId = await submitJob(file, resolvedArtist, resolvedTitle);
+      const jobId = await submitJob(file, resolvedArtist, resolvedTitle, usePrecise);
       await runJob(jobId);
     } catch (err) {
       setState("error");
       setStatus(err instanceof Error ? err.message : "Unknown error");
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artist, title]);
+  }, [artist, title, usePrecise]);
 
   // Search by name: the backend downloads the song, so the player streams it from there
   async function handleSearch(e: React.FormEvent) {
@@ -82,7 +96,7 @@ export default function HomePage() {
     setStepIdx(0);
     setStatus("Downloading the song...");
     try {
-      const jobId = await submitFromSearch(artist.trim(), title.trim());
+      const jobId = await submitFromSearch(artist.trim(), title.trim(), usePrecise);
       setAudioUrl(jobAudioUrl(jobId));
       await runJob(jobId);
     } catch (err) {
@@ -160,6 +174,23 @@ export default function HomePage() {
                 />
               </div>
             </div>
+
+            {canPreciseSync && (
+              <label className="flex items-center gap-3 text-sm text-zinc-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={preciseSync}
+                  onChange={(e) => togglePreciseSync(e.target.checked)}
+                  className="w-4 h-4 accent-violet-500"
+                />
+                <span>
+                  Precise sync (GPU)
+                  <span className="block text-xs text-zinc-500">
+                    Times each word on the singer&apos;s voice · about 10 s slower
+                  </span>
+                </span>
+              </label>
+            )}
 
             <form onSubmit={handleSearch}>
               <button

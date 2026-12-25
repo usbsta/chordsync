@@ -139,6 +139,17 @@ Without web chords: Viterbi over 24 triads + no-chord (madmom if installed).
 - A chord aligned to the audio moves words only if each word keeps >= 0.15 s;
   otherwise words keep the even LRC spread and the chord keeps its audio time.
 
+### Precise sync (services/vocal_sync.py, optional, GPU)
+
+"Precise sync (GPU)" in the UI (shown only when `GET /api/v1/jobs/capabilities`
+says `precise_sync: true`, i.e. torch sees CUDA and demucs + stable-ts are
+installed). Demucs isolates the vocals, Whisper (stable-ts `align`) places the
+known LRC words, and a line takes those word times only if its first word lands
+within 1.5 s of the LRC start (Whisper sometimes drifts by many seconds).
+Measured on 8 songs: median line-start error vs the vocal onset 0.03-0.46 s
+(LRC alone 0.09-0.80 s). Adds ~5 s per song on an RTX 5060 Ti once the models
+are loaded (first job loads them).
+
 ### Tests
 
 ```bash

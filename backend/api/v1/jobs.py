@@ -6,15 +6,16 @@ import numpy as np
 import soundfile as sf
 import aiofiles
 from pydantic import BaseModel
-from fastapi import APIRouter, BackgroundTasks, HTTPException, UploadFile, File
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
 
 from config import settings
 from models.job import ChordEvent, JobResponse, JobResult, JobStatus, SongInfo
 from utils.audio import get_audio_duration, prepare_audio, validate_file_size
 from services.chord_detection import detect_chords
 from services.transcription import (
-    transcribe_audio, words_from_lyrics, parse_lrc, build_events_from_ug_and_lrc,
+    transcribe_audio, words_from_lyrics, parse_lrc, parse_lrc_lines, build_events_from_ug_and_lrc,
 )
+from services import vocal_sync
 from services.separation import separate_stems, stem_url
 from services.chord_lookup import lookup_chords_full, parse_ug_chord_sheet
 from services.chord_alignment import (
@@ -105,7 +106,9 @@ def _align_web_sequence(sequence: list[str], audio_path: str) -> tuple[list[Chor
     return events, shift
 
 
-def _run_pipeline(job_id: str, upload_path: str, artist: str = "", title: str = "") -> None:
+def _run_pipeline(
+    job_id: str, upload_path: str, artist: str = "", title: str = "", precise_sync: bool = False,
+) -> None:
     """
     Full processing pipeline.
 
@@ -179,15 +182,23 @@ def _run_pipeline(job_id: str, upload_path: str, artist: str = "", title: str = 
         vocals_path = stem_paths.get("vocals", wav_path)
         transpose = 0  # semitones from the web sheet to the recording
 
+        # Precise sync (GPU): word times measured on the separated vocals
+        word_times: dict[int, list[float | None]] = {}
+        if precise_sync and lrc_lyrics and vocal_sync.available():
+            try:
+                word_times = vocal_sync.line_word_times(wav_path, parse_lrc_lines(lrc_lyrics, duration))
+            except Exception as exc:
+                print(f"[{job_id}] Precise sync failed ({exc}) — using LRC timing")
+
         if raw_content and lrc_lyrics:
             print(f"[{job_id}] Best path: UG inline chords + LRC timing")
             ug_pairs = parse_ug_chord_sheet(raw_content)
             words, chords, transpose = build_events_from_ug_and_lrc(
-                ug_pairs, lrc_lyrics, duration, chord_audio_path=wav_path,
+                ug_pairs, lrc_lyrics, duration, chord_audio_path=wav_path, word_times=word_times,
             )
 
         elif lrc_lyrics:
-            words = parse_lrc(lrc_lyrics, duration)
+            words = parse_lrc(lrc_lyrics, duration, word_times)
             chord_source = _mix_stems_for_chords(stem_paths, job_id, fallback_wav=wav_path)
             if web_sequence:
                 print(f"[{job_id}] LRC path: synced lyrics + web chord names aligned to audio")
@@ -245,8 +256,9 @@ def _run_pipeline(job_id: str, upload_path: str, artist: str = "", title: str = 
 async def submit_job(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    artist: str = "",
-    title: str = "",
+    artist: str = Form(""),
+    title: str = Form(""),
+    precise_sync: bool = Form(False),
 ) -> JobResponse:
     """
     Accept an audio file upload and start processing it in the background.
@@ -278,7 +290,7 @@ async def submit_job(
     _jobs[job_id] = JobResponse(job_id=job_id, status=JobStatus.pending)
 
     # FastAPI runs this in a thread after sending the 202 response
-    background_tasks.add_task(_run_pipeline, job_id, upload_path, artist, title)
+    background_tasks.add_task(_run_pipeline, job_id, upload_path, artist, title, precise_sync)
 
     return _jobs[job_id]
 
@@ -286,9 +298,10 @@ async def submit_job(
 class SearchRequest(BaseModel):
     artist: str
     title: str
+    precise_sync: bool = False
 
 
-def _run_pipeline_from_search(job_id: str, artist: str, title: str) -> None:
+def _run_pipeline_from_search(job_id: str, artist: str, title: str, precise_sync: bool = False) -> None:
     """Download audio from YouTube then run the full processing pipeline."""
     _jobs[job_id] = JobResponse(job_id=job_id, status=JobStatus.processing)
     try:
@@ -296,11 +309,17 @@ def _run_pipeline_from_search(job_id: str, artist: str, title: str) -> None:
         print(f"[{job_id}] Downloading: {artist} — {title}")
         upload_path, resolved_artist, resolved_title = download_audio(artist, title, job_dir)
         # Use the YouTube-resolved title (fixes typos in the user query)
-        _run_pipeline(job_id, upload_path, resolved_artist, resolved_title)
+        _run_pipeline(job_id, upload_path, resolved_artist, resolved_title, precise_sync)
     except Exception as exc:
         _jobs[job_id] = JobResponse(
             job_id=job_id, status=JobStatus.failed, error=str(exc)
         )
+
+
+@router.get("/capabilities")
+async def capabilities() -> dict:
+    """Optional features this server can run (the UI hides the others)."""
+    return {"precise_sync": vocal_sync.available()}
 
 
 @router.post("/from-search", response_model=JobResponse, status_code=202)
@@ -319,7 +338,8 @@ async def submit_from_search(
     _jobs[job_id] = JobResponse(job_id=job_id, status=JobStatus.pending)
 
     background_tasks.add_task(
-        _run_pipeline_from_search, job_id, request.artist.strip(), request.title.strip()
+        _run_pipeline_from_search, job_id, request.artist.strip(), request.title.strip(),
+        request.precise_sync,
     )
     return _jobs[job_id]
 
