@@ -26,12 +26,16 @@ _HEADERS = {
     )
 }
 
-# Chord name regex — covers major, minor, 7ths, sus, add, etc.
-_CHORD_RE = re.compile(
-    r'\b([A-G][#b]?'
-    r'(?:maj7?|min7?|m7?|dim7?|aug|sus[24]?|add9?|7|9|11|13)?)'
-    r'(?=\s|$|\|)'
+# One chord-name pattern shared by every parser: root, optional quality, an
+# optional number and any stacked extensions, plus an optional slash bass.
+# Matches C, Am, E5, Em11, F#7sus4, Am7b5, D7#9, Gadd9, C/G, Bbmaj7 ...
+CHORD_NAME = (
+    r"[A-G][#b]?(?:maj|min|dim|aug|sus|add|m|M|\+)?\d{0,2}"
+    r"(?:(?:maj|sus|add|b|#)\d{1,2})*(?:/[A-G][#b]?)?"
 )
+
+# Bare chord names in plain text (a whole token, not part of a word)
+_CHORD_RE = re.compile(r'\b(' + CHORD_NAME + r')(?=\s|$|\|)')
 
 _MIN_UNIQUE_CHORDS = 3
 
@@ -135,7 +139,7 @@ def _try_lacuerda(query: str) -> dict | None:
     raw_text = content_block.get_text()
 
     # Extract chord sequence from [Chord] markers (lacuerda inline format)
-    chord_sequence = re.findall(r'\[([A-G][#b]?(?:maj7?|min7?|m7?|dim7?|aug|sus[24]?|add9?|7|9|11|13)?)\]', raw_text)
+    chord_sequence = re.findall(r'\[(' + CHORD_NAME + r')\]', raw_text)
 
     lyrics_text = _extract_clean_lyrics(raw_text)
     result = _build_result(chord_sequence)
@@ -228,7 +232,7 @@ def _try_ultimate_guitar(artist: str, title: str) -> dict | None:
         return None
 
     # Extract chord sequence from [ch]Chord[/ch] markers
-    chord_sequence = re.findall(r'\[ch\]([A-G][#b]?(?:maj7?|min7?|m7?|dim7?|aug|sus[24]?|add9?|7|9|11|13)?)\[/ch\]', content)
+    chord_sequence = _UG_CHORD_TAG.findall(content)
 
     lyrics_text = _extract_clean_lyrics(content)
     result = _build_result(chord_sequence)
@@ -444,11 +448,10 @@ def _nearest_chord(chord: str, valid_chords: set[str]) -> str:
 
 # ── UG chord sheet parser ─────────────────────────────────────────────────────
 
-_UG_CHORD_TAG = re.compile(
-    r'\[ch\]([A-G][#b]?(?:maj7?|min7?|m7?|dim7?|aug|sus[24]?|add9?|7|9|11|13)?(?:/[A-G][#b]?)?)\[/ch\]'
-)
+_UG_CHORD_TAG = re.compile(r'\[ch\](' + CHORD_NAME + r')\[/ch\]')
 _GUITAR_TAB_LINE = re.compile(r'[eEBGDAd]\s*\|[-0-9hpb/\\|]+')
-_REAL_WORD = re.compile(r'[A-Za-zÀ-ÿ]{3,}')
+# a word of 2+ letters ("I do" is a lyric line; "x2" or "N.C." is not)
+_REAL_WORD = re.compile(r'[A-Za-zÀ-ÿ]{2,}')
 
 
 def parse_ug_chord_sheet(raw_content: str) -> list[tuple[str | None, str, bool]]:
@@ -465,13 +468,10 @@ def parse_ug_chord_sheet(raw_content: str) -> list[tuple[str | None, str, bool]]
       word          — the word text (punctuation included)
       is_line_start — True for the first word of each lyric line
     """
-    result: list[tuple[str | None, str, bool]] = []
-
-    for tab_match in re.finditer(r'\[tab\](.*?)\[/tab\]', raw_content, re.DOTALL):
-        block_pairs = _parse_tab_block(tab_match.group(1))
-        result.extend(block_pairs)
-
-    return result
+    # [tab] blocks hold the chord+lyric lines, but intros and solos are often
+    # written outside them, so the whole sheet is read; text lines that are
+    # not lyrics (tuning notes, labels) simply never match the synced lyrics.
+    return _parse_tab_block(re.sub(r'\[/?tab\]', '', raw_content))
 
 
 def _parse_tab_block(block: str) -> list[tuple[str | None, str, bool]]:
@@ -518,22 +518,22 @@ def _parse_tab_block(block: str) -> list[tuple[str | None, str, bool]]:
 
                 if next_has_lyrics and not next_has_chords:
                     # Classic format: chord line above lyric line
-                    pairs = _match_chords_to_lyrics(line, next_line)
-                    for k, (chord, word) in enumerate(pairs):
-                        result.append((chord, word, k == 0))
+                    _emit_line(result, _match_chords_to_lyrics(line, next_line))
                     i = j + 1
                     continue
 
             # Chord-only line (intro, instrumental, outro): keep its chords with
             # empty words so the aligner can place them between lyric lines.
-            for k, chord in enumerate(_UG_CHORD_TAG.findall(line)):
+            # "x2" / "(x4)" / "2x" at the end repeats the line.
+            repeat = re.search(r'(?:\bx\s*(\d)|\b(\d)\s*x)\W*$', clean, re.IGNORECASE)
+            times = int(repeat.group(1) or repeat.group(2)) if repeat else 1
+            chords = _UG_CHORD_TAG.findall(line) * max(1, min(times, 8))
+            for k, chord in enumerate(chords):
                 result.append((chord, "", k == 0))
 
         elif has_chords and has_lyrics:
             # Inline format: [ch]Am[/ch]word on the same line
-            pairs = _parse_inline_line(line)
-            for k, (chord, word) in enumerate(pairs):
-                result.append((chord, word, k == 0))
+            _emit_line(result, _parse_inline_line(line))
 
         elif has_lyrics:
             # Plain lyric line (no chords on this line)
@@ -545,16 +545,35 @@ def _parse_tab_block(block: str) -> list[tuple[str | None, str, bool]]:
     return result
 
 
+def _emit_line(result: list[tuple[str | None, str, bool]], pairs: list[tuple[str | None, str]]) -> None:
+    """
+    Append one sheet line as (chord, word, is_line_start) entries.
+
+    Chords written before the first word (a riff leading into the line) become
+    their own chord-only line, so they are timed before the sung line starts
+    instead of being squeezed onto its first word.
+    """
+    first_word = next((k for k, (_, w) in enumerate(pairs) if w), len(pairs))
+    for k, (chord, word) in enumerate(pairs):
+        result.append((chord, word, k == 0 or k == first_word))
+
+
+# Max columns between a chord and the start of the word it sits on (UG sheets
+# often drift by a character or two).
+_CHORD_WORD_TOLERANCE = 2
+
+
 def _match_chords_to_lyrics(chord_line: str, lyric_line: str) -> list[tuple[str | None, str]]:
     """
-    Map chords from a chord line to words in the lyric line using visual column position.
+    Map the chords of a chord line onto the words of the lyric line below it.
 
-    Uses a greedy sequential approach: iterate words left-to-right; assign the next
-    unassigned chord to a word when the chord's visual column is within 5 characters
-    of the word's start column.  This handles the ±1 column drift common in UG sheets
-    (e.g. "Bm" at col 6 paired with "boy" starting at col 5).
+    Every chord is kept, in column order. A chord within a couple of columns of
+    a word start goes on that word; any other chord (several chords over one
+    word, a riff before the first word, a chord after the last one) becomes a
+    chord-only entry with an empty word at its column.
     """
-    # Build (visual_column, chord) list — chord tags are invisible so they don't advance col
+    # (visual_column, chord) — the [ch] tags are hidden but the chord name is
+    # shown, so the name advances the column like the lyric text does
     chord_cols: list[tuple[int, str]] = []
     col = 0
     pos = 0
@@ -563,6 +582,7 @@ def _match_chords_to_lyrics(chord_line: str, lyric_line: str) -> list[tuple[str 
         m = _UG_CHORD_TAG.match(s, pos)
         if m:
             chord_cols.append((col, m.group(1)))
+            col += len(m.group(1))
             pos = m.end()
         else:
             col += 1
@@ -570,20 +590,22 @@ def _match_chords_to_lyrics(chord_line: str, lyric_line: str) -> list[tuple[str 
 
     words = [(m.start(), m.group()) for m in re.finditer(r'\S+', lyric_line)]
     if not words:
-        return []
+        return [(c, "") for _, c in chord_cols]
 
-    result: list[tuple[str | None, str]] = [(None, w) for _, w in words]
-    ci = 0  # next unassigned chord index
+    word_chord: list[str | None] = [None] * len(words)
+    loose: list[tuple[int, str]] = []  # chords not sitting on a word start
+    for ccol, cname in chord_cols:
+        wi = min(range(len(words)), key=lambda k: abs(words[k][0] - ccol))
+        if word_chord[wi] is None and abs(words[wi][0] - ccol) <= _CHORD_WORD_TOLERANCE:
+            word_chord[wi] = cname
+        else:
+            loose.append((ccol, cname))
 
-    for wi, (wcol, _) in enumerate(words):
-        if ci >= len(chord_cols):
-            break
-        ccol, cname = chord_cols[ci]
-        if abs(wcol - ccol) <= 5:
-            result[wi] = (cname, words[wi][1])
-            ci += 1
-
-    return result
+    # Merge words and loose chords by column; at the same column the word
+    # (and the chord on it) comes first.
+    items = [(wcol, 0, word_chord[k], w) for k, (wcol, w) in enumerate(words)]
+    items += [(ccol, 1, cname, "") for ccol, cname in loose]
+    return [(chord, word) for _, _, chord, word in sorted(items, key=lambda it: (it[0], it[1]))]
 
 
 def _parse_inline_line(line: str) -> list[tuple[str | None, str]]:
@@ -595,6 +617,8 @@ def _parse_inline_line(line: str) -> list[tuple[str | None, str]]:
     for part in parts:
         m = _UG_CHORD_TAG.fullmatch(part.strip())
         if m:
+            if pending:  # several chords before one word: keep the earlier one
+                pairs.append((pending, ""))
             pending = m.group(1)
         else:
             for i, word in enumerate(part.split()):
@@ -602,5 +626,7 @@ def _parse_inline_line(line: str) -> list[tuple[str | None, str]]:
                     pairs.append((pending if i == 0 else None, word))
                     if i == 0:
                         pending = None
+    if pending:  # chord after the last word
+        pairs.append((pending, ""))
 
     return pairs

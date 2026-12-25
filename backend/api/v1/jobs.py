@@ -138,7 +138,7 @@ def _run_pipeline(job_id: str, upload_path: str, artist: str = "", title: str = 
             print(f"[{job_id}] Fetching chords + lyrics from web: {artist} — {title}")
 
             # Synced lyrics first — if found we skip stable-ts and Whisper entirely
-            lrc_lyrics = fetch_synced_lyrics(artist, title)
+            lrc_lyrics = fetch_synced_lyrics(artist, title, duration)
 
             online = lookup_chords_full(artist, title)
             if online:

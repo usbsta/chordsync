@@ -125,6 +125,20 @@ result, shown as a capo hint). With UG + LRC, each chord is softly confined to
 its lyric line and words are interpolated between the aligned chords.
 Without web chords: Viterbi over 24 triads + no-chord (madmom if installed).
 
+### UG sheet + LRC merge (services/transcription.py)
+
+- Synced lyrics: LRCLib versions whose track length matches the audio are
+  merged by consensus (`consensus_lrc`: median time per line across agreeing
+  versions; single copies often have one line seconds off). syncedlyrics is
+  the fallback. Crammed or overlong LRCs are rejected (`lrc_problem`).
+- Each LRC line is matched to a span of the sheet's word stream (it may cover
+  half a sheet line or two); ties go to the next match after the cursor.
+- The karaoke shows the LRC words; the sheet's chords are projected onto them
+  (`_chords_onto_words`). Every chord of the sheet is kept (several per word,
+  riffs before a line, `x2` repeats, chord lines outside `[tab]`).
+- A chord aligned to the audio moves words only if each word keeps >= 0.15 s;
+  otherwise words keep the even LRC spread and the chord keeps its audio time.
+
 ### Tests
 
 ```bash

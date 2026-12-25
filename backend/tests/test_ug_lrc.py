@@ -54,3 +54,78 @@ def test_repeated_chorus_intro_and_timing(tmp_path):
     # The chord stays on the word the sheet puts it on ("G" over "down", 9 s).
     g_word = next(w for w in words if w.word == "down")
     assert abs(g_word.start - 9.0) < 0.4
+
+
+# ── Parsing regressions found on real songs ──────────────────────────────────
+
+from services.chord_lookup import _match_chords_to_lyrics, _UG_CHORD_TAG
+from services.lyrics_lookup import consensus_lrc, lrc_problem
+from services.transcription import _chords_onto_words, _parse_lrc_lines
+
+
+def test_extended_chord_names_are_kept():
+    # "About a Girl": E5 / Em11 / F#7sus4 were silently dropped
+    tags = "[ch]E5[/ch] [ch]Em11[/ch] [ch]F#7sus4[/ch] [ch]Am7b5[/ch] [ch]C/G[/ch] [ch]Bbmaj7[/ch]"
+    assert _UG_CHORD_TAG.findall(tags) == ["E5", "Em11", "F#7sus4", "Am7b5", "C/G", "Bbmaj7"]
+
+
+def test_every_chord_of_a_dense_riff_is_kept_in_column_order():
+    # 7 chords over 5 words; chord names take columns like the lyrics do
+    chord_line = "[ch]E5[/ch] [ch]Em11[/ch] [ch]G[/ch]      [ch]Em11[/ch] [ch]E5[/ch] [ch]Em11[/ch] [ch]G[/ch]"
+    pairs = _match_chords_to_lyrics(chord_line, "I    need    an    easy    friend")
+    assert [c for c, _ in pairs if c] == ["E5", "Em11", "G", "Em11", "E5", "Em11", "G"]
+    assert [w for _, w in pairs if w] == ["I", "need", "an", "easy", "friend"]
+
+
+def test_short_lyric_line_under_chords_is_lyrics():
+    sheet = "[tab][ch]Em[/ch]  [ch]G[/ch]\nI do[/tab]"
+    assert [(c, w) for c, w, _ in parse_ug_chord_sheet(sheet)] == [("Em", "I"), ("G", "do")]
+
+
+def test_chord_line_outside_tab_with_repeat():
+    sheet = "[Solo]\n[ch]Am[/ch] [ch]F[/ch] x2\n[tab][ch]C[/ch]\nHello there[/tab]"
+    chords = [c for c, w, _ in parse_ug_chord_sheet(sheet) if c and not w]
+    assert chords == ["Am", "F", "Am", "F"]
+
+
+def test_lrc_empty_line_does_not_swallow_the_next_one():
+    lrc = "[00:10.00] First line here\n[00:14.84] \n[00:52.21] After the solo\n[00:20.00][01:00.00] Twice sung"
+    lines = _parse_lrc_lines(lrc, 90.0)
+    assert [(t, txt) for t, _, txt in lines] == [
+        (10.0, "First line here"), (20.0, "Twice sung"), (52.21, "After the solo"), (60.0, "Twice sung")]
+    assert lines[0][1] == 14.84  # the empty entry ends the line before the solo
+
+
+def test_karaoke_shows_lrc_words_with_sheet_chords():
+    sheet = [("G", "You're"), (None, "gonna"), ("D", "be"), (None, "the"), ("Em", "one")]
+    out = _chords_onto_words(sheet, "Oh you're gonna be the one".split())
+    assert [w for _, w in out if w] == ["Oh", "you're", "gonna", "be", "the", "one"]
+    assert dict((w, c) for c, w in out if c) == {"you're": "G", "be": "D", "one": "Em"}
+
+
+def _lrc(times):
+    words = ["first line goes here", "second one follows", "third line is sung", "fourth to end"]
+    return "\n".join(f"[00:{t:05.2f}] {w}" for t, w in zip(times, words))
+
+
+def test_consensus_fixes_a_line_most_versions_place_right():
+    versions = [_lrc([15.0, 18.3, 22.0, 25.6])] * 3 + [_lrc([5.1, 18.3, 22.0, 25.6])] * 2
+    merged = consensus_lrc(versions[::-1])  # bad versions first: order must not matter
+    assert merged.splitlines()[0].startswith("[00:15.00]")
+
+
+def test_crammed_lrc_is_flagged():
+    crammed = _lrc([15.0, 15.2, 15.4, 15.6])
+    assert lrc_problem(crammed, 30.0) is not None
+    assert lrc_problem(_lrc([15.0, 18.3, 22.0, 25.6]), 30.0) is None
+
+
+def test_chord_anchor_never_squeezes_words(tmp_path):
+    # The audio changes chord at the line start, the sheet puts it on the 5th
+    # word: the words must keep a plausible length (Creep, first line).
+    path = str(tmp_path / "song.wav")
+    make_song(path, ["C", "G"], [5.0, 6.0])
+    sheet = "[tab][ch]C[/ch]\nIntro words go[/tab]\n[tab]                     [ch]G[/ch]\nWhen you were here before[/tab]"
+    lrc = "[00:01.00] Intro words go\n[00:05.00] When you were here before\n[00:10.00] "
+    words, _, _ = build_events_from_ug_and_lrc(parse_ug_chord_sheet(sheet), lrc, 11.0, chord_audio_path=path)
+    assert min(w.end - w.start for w in words) >= 0.15
