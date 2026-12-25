@@ -41,6 +41,8 @@ def test_repeated_chorus_intro_and_timing(tmp_path):
 
     line_starts = [w.start for w in words if w.newline]
     assert len(line_starts) == 7  # the old merge dropped the repeated chorus (5 of 7)
+    # LRC line starts are kept exactly (chord anchors must not move them)
+    assert line_starts == [7.0, 11.0, 15.0, 19.0, 23.0, 27.0, 31.0]
     assert transpose == 0
 
     # Every chord change in the recording is found within 0.4 s with the right name.

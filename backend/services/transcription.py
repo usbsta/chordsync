@@ -190,10 +190,12 @@ def build_events_from_ug_and_lrc(
             continue
         pairs = ug_lines[j]
         n = len(pairs)
-        anchors = {0: t0, n: t1}  # word position -> time; aligned chords override
-        for k in range(n):
+        # LRC line starts are ground truth: the first word stays there. Chords
+        # aligned inside the line move the words they sit on (uneven phrasing).
+        anchors = {0: t0, n: t1}  # word position -> time
+        for k in range(1, n):
             c = chord_at.get((r, k))
-            if c is not None and times_for_chord[c] != guesses[c]:
+            if c is not None and times_for_chord[c] != guesses[c] and t0 < times_for_chord[c] < t1:
                 anchors[k] = times_for_chord[c]
         ks = np.array(sorted(anchors), dtype=float)
         ts = np.maximum.accumulate([anchors[int(k)] for k in ks])  # keep time monotonic
