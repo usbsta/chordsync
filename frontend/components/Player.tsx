@@ -114,7 +114,7 @@ export default function Player({ audioUrl, result }: Props) {
   }
 
   useEffect(() => {
-    if (result.stems) player.load();
+    if (!hasStemsFallback) player.load();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -287,10 +287,10 @@ export default function Player({ audioUrl, result }: Props) {
 
           <button
             onClick={togglePlay}
-            disabled={!!result.stems && !player.loaded}
+            disabled={!hasStemsFallback && !player.loaded}
             className="w-12 h-12 rounded-full bg-violet-600 hover:bg-violet-500 active:bg-violet-700 flex items-center justify-center text-white text-lg transition-all shadow-lg shadow-violet-900/60 disabled:opacity-40 hover:scale-105 active:scale-95"
           >
-            {result.stems && !player.loaded ? (
+            {!hasStemsFallback && !player.loaded ? (
               <span className="text-sm animate-spin">⏳</span>
             ) : playing ? "⏸" : "▶"}
           </button>
@@ -300,7 +300,7 @@ export default function Player({ audioUrl, result }: Props) {
       </div>
 
       {/* ── Stem mixer ── */}
-      {result.stems && (
+      {!hasStemsFallback && (
         <div className="bg-zinc-900/80 border border-zinc-800 rounded-2xl p-5 backdrop-blur-sm">
           <StemMixer
             stems={player.stems}
