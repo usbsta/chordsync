@@ -1,3 +1,4 @@
+import re
 import uuid
 from pathlib import Path
 
@@ -23,6 +24,13 @@ from services.chord_alignment import (
 # A web sheet that fits the audio this much worse than free decoding is
 # probably for another song (wrong search hit): fall back to the audio.
 WEB_SHEET_MAX_GAP = 0.025
+# Pop/rock songs rarely use more than 8 different chord roots; a sheet with
+# more is usually a scraping error, and such a sheet fits almost any audio.
+WEB_SHEET_MAX_ROOTS = 8
+
+
+def _distinct_roots(sequence: list[str]) -> int:
+    return len({re.match(r"[A-G][#b]?", c).group() for c in sequence if re.match(r"[A-G][#b]?", c)})
 from services.lyrics_lookup import fetch_lyrics, fetch_synced_lyrics
 from services.youtube import download_audio
 
@@ -77,6 +85,11 @@ def _align_web_sequence(sequence: list[str], audio_path: str) -> tuple[list[Chor
     Returns the chord events and the sheet-to-recording shift in semitones.
     """
     chroma, times = compute_chroma(audio_path)
+    if _distinct_roots(sequence) > WEB_SHEET_MAX_ROOTS:
+        print(f"[chord] web sheet uses {_distinct_roots(sequence)} roots, ignoring it")
+        free = decode_free(chroma, times)
+        return [ChordEvent(time=round(seg.start, 3), chord=seg.chord)
+                for i, seg in enumerate(free) if i == 0 or free[i - 1].chord != seg.chord], 0
     shift = estimate_transposition(sequence, chroma)
     aligned = align_sequence(sequence, chroma, times, shift)
     free = decode_free(chroma, times)

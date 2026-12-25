@@ -1,6 +1,7 @@
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 try:
@@ -80,14 +81,23 @@ def download_audio(artist: str, title: str, output_dir: str) -> tuple[str, str, 
     if cookies_file:
         ydl_opts["cookiefile"] = cookies_file
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        # extract_info with download=False first to grab metadata, then download
-        info = ydl.extract_info(query, download=False)
-        if info and "entries" in info and info["entries"]:
-            video_info = info["entries"][0] or {}
-        elif info:
-            video_info = info
-        ydl.download([query])
+    # One search + download pass; YouTube sometimes answers 403 on a format URL,
+    # and a fresh extraction usually gets a working one.
+    info: dict | None = None
+    for attempt in range(1, 4):
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(query, download=True)
+            break
+        except yt_dlp.utils.DownloadError as exc:
+            if attempt == 3:
+                raise
+            print(f"[youtube] attempt {attempt} failed ({exc}), retrying")
+            time.sleep(2 * attempt)
+    if info and "entries" in info and info["entries"]:
+        video_info = info["entries"][0] or {}
+    elif info:
+        video_info = info
 
     wav_path = out_dir / "upload.wav"
     if not wav_path.exists():
