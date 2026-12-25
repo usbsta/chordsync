@@ -4,9 +4,11 @@ import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from fastapi import FastAPI
+import re
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from api.v1.jobs import router as jobs_router, _jobs
 from api.v1.songs import router as songs_router
@@ -58,8 +60,45 @@ app.add_middleware(
 app.include_router(jobs_router, prefix="/api/v1")
 app.include_router(songs_router, prefix="/api/v1")
 
-# Serve stem audio files directly — frontend fetches them for the mixer
-app.mount("/storage", StaticFiles(directory=settings.storage_path), name="storage")
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+_MEDIA_TYPES = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".json": "application/json"}
+
+
+@app.get("/storage/{job_id}/{filename:path}")
+async def storage_file(job_id: str, filename: str, request: Request) -> Response:
+    """
+    Serve job audio (stems, prepared audio) with HTTP Range support.
+
+    iOS Safari only plays <audio> from servers that answer Range requests
+    with 206; Starlette 0.37's StaticFiles always sends the whole file.
+    """
+    parts = [job_id, *filename.split("/")]
+    if not all(_SAFE_NAME.match(p) and p not in (".", "..") for p in parts):
+        raise HTTPException(status_code=404)
+    path = Path(settings.storage_path).joinpath(*parts)
+    if not path.is_file():
+        raise HTTPException(status_code=404)
+
+    size = path.stat().st_size
+    headers = {"Accept-Ranges": "bytes"}
+    media_type = _MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    match = re.match(r"bytes=(\d*)-(\d*)$", request.headers.get("range", ""))
+    if not match or not (match.group(1) or match.group(2)):
+        return Response(path.read_bytes(), media_type=media_type, headers=headers)
+
+    if match.group(1):
+        start = int(match.group(1))
+        end = min(int(match.group(2)) if match.group(2) else size - 1, size - 1)
+    else:  # suffix range: last N bytes
+        start, end = max(size - int(match.group(2)), 0), size - 1
+    if start > end or start >= size:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+
+    with path.open("rb") as f:
+        f.seek(start)
+        chunk = f.read(end - start + 1)
+    headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return Response(chunk, status_code=206, media_type=media_type, headers=headers)
 
 
 @app.get("/health")
