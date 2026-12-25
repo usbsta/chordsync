@@ -16,7 +16,13 @@ from services.transcription import (
 )
 from services.separation import separate_stems, stem_url
 from services.chord_lookup import lookup_chords_full, parse_ug_chord_sheet
-from services.chord_alignment import align_sequence, compute_chroma, estimate_transposition
+from services.chord_alignment import (
+    align_sequence, compute_chroma, decode_free, estimate_transposition, mean_fit,
+)
+
+# A web sheet that fits the audio this much worse than free decoding is
+# probably for another song (wrong search hit): fall back to the audio.
+WEB_SHEET_MAX_GAP = 0.025
 from services.lyrics_lookup import fetch_lyrics, fetch_synced_lyrics
 from services.youtube import download_audio
 
@@ -72,8 +78,15 @@ def _align_web_sequence(sequence: list[str], audio_path: str) -> tuple[list[Chor
     """
     chroma, times = compute_chroma(audio_path)
     shift = estimate_transposition(sequence, chroma)
+    aligned = align_sequence(sequence, chroma, times, shift)
+    free = decode_free(chroma, times)
+    web_fit, free_fit = mean_fit(aligned, chroma, times, shift), mean_fit(free, chroma, times)
+    print(f"[chord] web sheet fit {web_fit:.3f} vs audio-only {free_fit:.3f}")
+    if web_fit < free_fit - WEB_SHEET_MAX_GAP:
+        print("[chord] web sheet does not match the recording, using audio-only chords")
+        aligned, shift = free, 0
     events: list[ChordEvent] = []
-    for seg in align_sequence(sequence, chroma, times, shift):
+    for seg in aligned:
         if not events or events[-1].chord != seg.chord:
             events.append(ChordEvent(time=round(seg.start, 3), chord=seg.chord))
     return events, shift

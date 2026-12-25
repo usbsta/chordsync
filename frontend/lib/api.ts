@@ -44,3 +44,8 @@ export async function submitFromSearch(artist: string, title: string): Promise<s
   const data: JobResponse = await res.json();
   return data.job_id;
 }
+
+// Audio prepared by the backend for a job (used when the song came from a search)
+export function jobAudioUrl(jobId: string): string {
+  return `${API_URL}/storage/${jobId}/audio.wav`;
+}

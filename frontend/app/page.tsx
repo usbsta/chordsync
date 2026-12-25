@@ -3,7 +3,7 @@
 import { useState, useCallback } from "react";
 import UploadZone from "@/components/UploadZone";
 import Player from "@/components/Player";
-import { submitJob, pollJob } from "@/lib/api";
+import { submitJob, submitFromSearch, jobAudioUrl, pollJob } from "@/lib/api";
 import type { JobResult } from "@/lib/types";
 
 type AppState = "idle" | "loading" | "done" | "error";
@@ -73,6 +73,23 @@ export default function HomePage() {
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [artist, title]);
+
+  // Search by name: the backend downloads the song, so the player streams it from there
+  async function handleSearch(e: React.FormEvent) {
+    e.preventDefault();
+    if (!artist.trim() || !title.trim()) return;
+    setState("loading");
+    setStepIdx(0);
+    setStatus("Downloading the song...");
+    try {
+      const jobId = await submitFromSearch(artist.trim(), title.trim());
+      setAudioUrl(jobAudioUrl(jobId));
+      await runJob(jobId);
+    } catch (err) {
+      setState("error");
+      setStatus(err instanceof Error ? err.message : "Unknown error");
+    }
+  }
 
   function reset() {
     setState("idle");
@@ -144,8 +161,18 @@ export default function HomePage() {
               </div>
             </div>
 
-            <p className="text-zinc-600 text-xs text-center -mt-2">
-              Artist &amp; title are detected automatically from the filename — or fill them in for better chord &amp; lyric lookup
+            <form onSubmit={handleSearch}>
+              <button
+                type="submit"
+                disabled={!artist.trim() || !title.trim()}
+                className="w-full py-3 rounded-xl text-sm font-semibold bg-violet-600 text-white shadow-lg shadow-violet-900/50 disabled:bg-zinc-800 disabled:text-zinc-500 disabled:shadow-none transition-all"
+              >
+                🔍  Search by name
+              </button>
+            </form>
+
+            <p className="text-zinc-600 text-xs text-center">
+              — or upload a file (artist &amp; title are read from the filename if empty) —
             </p>
 
             <UploadZone onFile={handleFile} disabled={false} />

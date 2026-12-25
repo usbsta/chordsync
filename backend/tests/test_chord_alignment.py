@@ -66,3 +66,13 @@ def test_transposition_detected(song, tmp_path):
 def test_chord_templates(name, notes):
     t = ca.chord_template(name)
     assert set(np.flatnonzero(t)) == notes
+
+
+def test_wrong_sheet_fits_worse_than_audio(song):
+    free = ca.mean_fit(ca.decode_free(song["chroma"], song["times"]), song["chroma"], song["times"])
+    right = ca.mean_fit(ca.align_sequence(SONG, song["chroma"], song["times"]), song["chroma"], song["times"])
+    junk = ["C#", "E", "D#", "A#", "G#", "B", "F#", "D", "A", "E", "C#", "F"] * 3
+    k = ca.estimate_transposition(junk, song["chroma"])
+    wrong = ca.mean_fit(ca.align_sequence(junk, song["chroma"], song["times"], k), song["chroma"], song["times"], k)
+    assert right > free - 0.025  # kept (jobs.WEB_SHEET_MAX_GAP)
+    assert wrong < free - 0.025  # rejected

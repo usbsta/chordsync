@@ -54,23 +54,28 @@ def download_audio(artist: str, title: str, output_dir: str) -> tuple[str, str, 
     # - cookies: authenticate the session so YouTube doesn't show bot-check interstitials
     # - bgutil: provides the PO token that mweb requires to access audio formats
     # Without cookies, Railway IPs get bot-checked regardless of client.
-    bgutil_url = os.getenv("BGUTIL_HTTP_API_URL", "http://localhost:4416")
-
-    ydl_opts = {
+    ydl_opts: dict = {
         "format": "bestaudio/best",
-        "extractor_args": {
-            "youtube": {"player_client": ["mweb"]},
-            "youtubepot-bgutilhttp": {"base_url": [bgutil_url]},
-        },
         "outtmpl": str(out_dir / "upload.%(ext)s"),
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "wav",
             "preferredquality": "0",
         }],
+        # YouTube's JS challenges need a JS runtime; Node is in the Docker image.
+        "js_runtimes": {"node": {}},
         "quiet": True,
         "no_warnings": True,
     }
+
+    # Datacenter IPs (Railway) need PO tokens from the bgutil sidecar and the
+    # mweb client; from a home connection yt-dlp's default clients just work.
+    bgutil_url = os.getenv("BGUTIL_HTTP_API_URL", "").strip()
+    if bgutil_url:
+        ydl_opts["extractor_args"] = {
+            "youtube": {"player_client": ["mweb"]},
+            "youtubepot-bgutilhttp": {"base_url": [bgutil_url]},
+        }
 
     if cookies_file:
         ydl_opts["cookiefile"] = cookies_file

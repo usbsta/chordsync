@@ -225,3 +225,16 @@ def decode_free(chroma: np.ndarray, times: np.ndarray) -> list[AlignedChord]:
         path[t] = state
         state = back[t, state]
     return _segments(path, times, names, offset=0, last=len(names))
+
+
+def mean_fit(segments: list[AlignedChord], chroma: np.ndarray, times: np.ndarray, shift: int = 0) -> float:
+    """Mean chroma/template similarity over the frames covered by chord segments."""
+    total, n = 0.0, 0
+    for seg in segments:
+        t = chord_template(seg.chord, shift)
+        if t is None:
+            continue
+        mask = (times >= seg.start) & (times < seg.end)
+        total += float((t @ chroma[:, mask]).sum())
+        n += int(mask.sum())
+    return total / n if n else 0.0
