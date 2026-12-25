@@ -24,6 +24,7 @@ export interface JobResult {
   song: SongInfo | null;
   chord_set: string[] | null;  // unique chords used in the song
   stems: Record<string, string> | null;
+  transpose: number;  // semitones from the web sheet to the recording (0 = as written)
 }
 
 export type JobStatus = "pending" | "processing" | "done" | "failed";

@@ -1,5 +1,7 @@
 import re
 
+import numpy as np
+
 try:
     import whisper as _whisper
     _WHISPER_AVAILABLE = True
@@ -69,72 +71,153 @@ def parse_lrc(lrc_text: str, total_duration: float) -> list[WordEvent]:
 
 # ── UG inline chords + LRC timing → events ────────────────────────────────────
 
+# A sung line rarely needs more than this per word; caps lines that are
+# followed by a long instrumental gap (LRC only gives the next line's start).
+_MAX_SECONDS_PER_WORD = 0.6
+_MATCH_FORWARD = 0.25   # min word overlap to accept the next UG lines
+_MATCH_ANYWHERE = 0.6   # min overlap to jump back (a repeated chorus)
+
+
+def _match_ug_line(lrc_line: str, lyric_rows: list[int], ug_lines: list, cursor: int) -> int | None:
+    """
+    Index of the UG line that best matches an LRC line, or None.
+
+    Forward lines (from `cursor`) are preferred; a line before the cursor is
+    accepted only with a strong overlap, because sheets usually write a
+    chorus once and the LRC repeats it.
+    """
+    lrc_words = set(_normalize(lrc_line).split())
+    if not lrc_words:
+        return None
+    best: tuple[float, int] | None = None
+    for j in lyric_rows:
+        ug_words = set(_normalize(" ".join(w for _, w in ug_lines[j])).split())
+        score = len(lrc_words & ug_words) / len(lrc_words)
+        forward = cursor <= j < cursor + 10
+        if score < (_MATCH_FORWARD if forward else _MATCH_ANYWHERE):
+            continue
+        rank = score + (0.2 if forward else 0.0) - 0.001 * abs(j - cursor)
+        if best is None or rank > best[0]:
+            best = (rank, j)
+    return best[1] if best else None
+
+
 def build_events_from_ug_and_lrc(
     ug_pairs: list[tuple[str | None, str, bool]],
     lrc_text: str,
     total_duration: float,
-) -> tuple[list[WordEvent], list[ChordEvent]]:
+    chord_audio_path: str | None = None,
+) -> tuple[list[WordEvent], list[ChordEvent], int]:
     """
-    Combine UG chord-word pairs (accurate chord names + word order) with
-    LRC line timestamps (accurate timing) to produce synchronized events.
+    Combine UG chord-word pairs (chord names + word order) with LRC line
+    timestamps, then align the chords to the audio.
 
-    UG gives us: which chord plays at which word.
-    LRC gives us: when each lyric line starts.
-    Together: each word has a timestamp AND the correct chord label.
+    Returns (words, chords, transpose). `transpose` is the semitone shift found
+    between the sheet and the recording (0 when no audio is given).
+
+    1. Each LRC line is matched to a UG lyric line (repeats allowed), and the
+       chord-only UG lines between matches (intro, solos, outro) are kept.
+    2. Every chord gets a time window from its line; chords are then aligned
+       to the audio chroma with services.chord_alignment (windows are soft).
+    3. Word times inside a line are interpolated between the aligned chord
+       times, so each chord sits on the word the sheet puts it on.
     """
     lrc_lines = _parse_lrc_lines(lrc_text)
     if not lrc_lines:
-        # No LRC available — distribute uniformly as last resort
-        return _uniform_from_ug(ug_pairs, total_duration)
+        words, chords = _uniform_from_ug(ug_pairs, total_duration)
+        return words, chords, 0
 
-    # Group UG pairs into lyric lines
     ug_lines = _group_ug_lines(ug_pairs)
+    is_lyric = [any(w for _, w in line) for line in ug_lines]
+    lyric_rows = [j for j, ok in enumerate(is_lyric) if ok]
 
-    # Match each LRC line to a UG line by text similarity
-    lrc_with_ends = [
-        (t, lrc_lines[i + 1][0] if i + 1 < len(lrc_lines) else total_duration, text)
-        for i, (t, text) in enumerate(lrc_lines)
-    ]
-
-    word_events:  list[WordEvent]  = []
-    chord_events: list[ChordEvent] = []
-    ug_idx = 0
-
-    for t_start, t_end, lrc_text_line in lrc_with_ends:
-        if ug_idx >= len(ug_lines):
-            break
-
-        # Find the best-matching UG line (greedy, look-ahead of 4)
-        lrc_words = set(_normalize(lrc_text_line).split())
-        best_idx   = ug_idx
-        best_score = -1.0
-
-        for j in range(ug_idx, min(ug_idx + 10, len(ug_lines))):
-            ug_text  = " ".join(w for _, w in ug_lines[j])
-            ug_words = set(_normalize(ug_text).split())
-            score = len(lrc_words & ug_words) / len(lrc_words) if lrc_words else 0.0
-            if score > best_score:
-                best_score = score
-                best_idx   = j
-
-        if best_score < 0.25:
-            # No meaningful overlap — LRC line is probably instrumental, skip it
+    # rows: (ug_line_index, t_start, t_end_words, t_next_line, is_lyric)
+    rows: list[tuple[int, float, float, float, bool]] = []
+    cursor, prev_t = 0, 0.0
+    for i, (t_start, text) in enumerate(lrc_lines):
+        t_next = lrc_lines[i + 1][0] if i + 1 < len(lrc_lines) else total_duration
+        j = _match_ug_line(text, lyric_rows, ug_lines, cursor)
+        if j is None:
             continue
+        # chord-only lines skipped over on the way forward (intro / instrumental)
+        for k in range(cursor, j):
+            if not is_lyric[k]:
+                rows.append((k, prev_t, t_start + 0.5, t_start + 0.5, False))
+        n_words = sum(1 for _, w in ug_lines[j] if w)
+        t_end = min(t_next, t_start + max(1.5, _MAX_SECONDS_PER_WORD * n_words))
+        rows.append((j, t_start, t_end, t_next, True))
+        cursor, prev_t = j + 1, t_start
+    for k in range(cursor, len(ug_lines)):  # outro
+        if not is_lyric[k]:
+            rows.append((k, prev_t, total_duration, total_duration, False))
 
-        line_pairs = ug_lines[best_idx]
-        ug_idx     = best_idx + 1
-
-        n    = len(line_pairs)
-        step = (t_end - t_start) / n if n else 0.0
-
-        for j, (chord, word) in enumerate(line_pairs):
-            w_start = round(t_start + j * step, 3)
-            w_end   = round(t_start + (j + 1) * step, 3)
-            word_events.append(WordEvent(start=w_start, end=w_end, word=word, newline=(j == 0)))
+    # Chord list with a first-guess time (words spread evenly) and a window
+    names: list[str] = []
+    guesses: list[float] = []
+    windows: list[tuple[float, float]] = []
+    owner: list[tuple[int, int]] = []  # (row, word position) of each chord
+    for r, (j, t0, t1, t_next, lyric) in enumerate(rows):
+        pairs = ug_lines[j]
+        step = (t1 - t0) / max(len(pairs), 1)
+        # a chord may ring until the next line starts
+        lo, hi = (t0 - 1.0, t_next + 1.0) if lyric else (t0, t1)
+        for k, (chord, _) in enumerate(pairs):
             if chord:
-                chord_events.append(ChordEvent(time=w_start, chord=chord))
+                names.append(chord)
+                guesses.append(t0 + k * step)
+                windows.append((lo, hi))
+                owner.append((r, k))
 
-    return word_events, chord_events
+    times_for_chord = list(guesses)
+    transpose = 0
+    if chord_audio_path and names:
+        from services.chord_alignment import align_sequence, compute_chroma, estimate_transposition
+        chroma, frame_times = compute_chroma(chord_audio_path)
+        transpose = estimate_transposition(names, chroma)
+        for seg in align_sequence(names, chroma, frame_times, transpose, windows):
+            i = seg.index
+            if i > 0 and names[i] == names[i - 1]:
+                continue  # same chord as before: the boundary is arbitrary, keep the LRC guess
+            lo, hi = windows[i]
+            if times_for_chord[i] == guesses[i] and lo <= seg.start <= hi:
+                times_for_chord[i] = seg.start  # first placement inside its window
+
+    # Words: interpolate inside each lyric line between its aligned chords
+    chord_at: dict[tuple[int, int], int] = {o: c for c, o in enumerate(owner)}
+    word_events: list[WordEvent] = []
+    for r, (j, t0, t1, _, lyric) in enumerate(rows):
+        if not lyric:
+            continue
+        pairs = ug_lines[j]
+        n = len(pairs)
+        anchors = {0: t0, n: t1}  # word position -> time; aligned chords override
+        for k in range(n):
+            c = chord_at.get((r, k))
+            if c is not None and times_for_chord[c] != guesses[c]:
+                anchors[k] = times_for_chord[c]
+        ks = np.array(sorted(anchors), dtype=float)
+        ts = np.maximum.accumulate([anchors[int(k)] for k in ks])  # keep time monotonic
+        starts = np.interp(np.arange(n + 1), ks, ts)
+        first = True
+        for k, (_, word) in enumerate(pairs):
+            c = chord_at.get((r, k))
+            if c is not None:
+                times_for_chord[c] = float(starts[k])  # chord stays on its word
+            if word:
+                word_events.append(WordEvent(start=round(float(starts[k]), 3),
+                                             end=round(float(starts[k + 1]), 3),
+                                             word=word, newline=first))
+                first = False
+
+    chord_events = sorted(
+        (ChordEvent(time=round(t, 3), chord=c) for t, c in zip(times_for_chord, names)),
+        key=lambda e: e.time,
+    )
+    merged: list[ChordEvent] = []
+    for ev in chord_events:
+        if not merged or ev.chord != merged[-1].chord:
+            merged.append(ev)
+    return word_events, merged, transpose
 
 
 def _parse_lrc_lines(lrc_text: str) -> list[tuple[float, str]]:
@@ -181,7 +264,8 @@ def _uniform_from_ug(
     chords: list[ChordEvent] = []
     for i, (chord, word, is_start) in enumerate(pairs):
         t = round(i * step, 3)
-        words.append(WordEvent(start=t, end=round(t + step, 3), word=word, newline=is_start))
+        if word:  # chord-only entries (intro, solos) have no word
+            words.append(WordEvent(start=t, end=round(t + step, 3), word=word, newline=is_start))
         if chord:
             chords.append(ChordEvent(time=t, chord=chord))
     return words, chords

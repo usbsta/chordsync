@@ -115,6 +115,24 @@ Resample to 22050 Hz (mono)
 Merge timelines → JSON result stored per job_id
 ```
 
+### Chord timing (services/chord_alignment.py)
+
+Web chord names never get evenly spaced or cyclic times. Every web path aligns
+the chord list to the audio with a Viterbi pass over chroma/template similarity:
+order preferred, skips and jumps back allowed (sections written once), the
+sheet-to-recording transposition estimated over 12 shifts (`transpose` in the
+result, shown as a capo hint). With UG + LRC, each chord is softly confined to
+its lyric line and words are interpolated between the aligned chords.
+Without web chords: Viterbi over 24 triads + no-chord (madmom if installed).
+
+### Tests
+
+```bash
+cd backend
+pip install pytest
+python -m pytest tests     # synthetic audio only, no songs needed
+```
+
 ---
 
 ## Data Formats

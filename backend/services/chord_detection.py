@@ -1,26 +1,16 @@
 """
-Chord detection service.
+Chord detection service (used when no chord sheet is found on the web).
 
 Uses madmom's DeepChroma + RNN pipeline when available (much more accurate).
-Falls back to the librosa chroma template-matching approach if madmom is not installed
-or fails to load (e.g. Python version incompatibility).
+madmom is optional: the PyPI release does not build on Python >= 3.10, so it
+is not in requirements.txt; install it from git to enable it.
 
-madmom approach:
-  - DeepChromaProcessor: CNN trained on large datasets to extract pitch-class features
-    that are more robust than raw CQT chroma (especially against timbre variation)
-  - DeepChromaChordRecognitionProcessor: Bi-directional RNN + HMM that maps the chroma
-    sequence to a chord label sequence, learning temporal dependencies between chords
-
-librosa fallback:
-  - HPSS to isolate harmonics
-  - CQT chroma + median filter smoothing
-  - Template matching with minimum duration gate
+Fallback: CQT chroma over the whole song + Viterbi decoding over the 24
+major/minor triads and "no chord" (services/chord_alignment.decode_free).
 """
 
-import numpy as np
-import librosa
-
 from models.job import ChordEvent
+from services.chord_alignment import compute_chroma, decode_free
 
 # ── Try to import madmom ──────────────────────────────────────────────────────
 try:
@@ -29,42 +19,6 @@ try:
     _MADMOM_AVAILABLE = True
 except Exception:
     _MADMOM_AVAILABLE = False
-
-# ── Constants for the librosa fallback ───────────────────────────────────────
-NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-
-MAJOR_TEMPLATES = np.array([
-    [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0],
-    [0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0],
-    [0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0],
-    [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0],
-    [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1],
-    [1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0],
-    [0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0],
-    [0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1],
-    [1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0],
-    [0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0],
-    [0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0],
-    [0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1],
-], dtype=float)
-
-MINOR_TEMPLATES = np.array([
-    [1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0],
-    [0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
-    [0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0],
-    [0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0],
-    [0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1],
-    [1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0],
-    [0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0],
-    [0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0],
-    [0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1],
-    [1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0],
-    [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
-    [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-], dtype=float)
-
-MAJOR_TEMPLATES /= np.linalg.norm(MAJOR_TEMPLATES, axis=1, keepdims=True)
-MINOR_TEMPLATES /= np.linalg.norm(MINOR_TEMPLATES, axis=1, keepdims=True)
 
 
 # ── Public entry point ────────────────────────────────────────────────────────
@@ -93,7 +47,7 @@ def _detect_with_madmom(wav_path: str, tau: float = 3.0) -> list[ChordEvent]:
     The `tau` parameter controls the HMM transition regularization:
       - Higher tau → fewer chord changes (more stable, may miss fast changes)
       - Lower tau  → more chord changes (more responsive, may flicker on noise)
-    Default madmom value is ~100; we use 6 for more responsive tracking.
+    Default madmom value is ~100; 3 tracks fast changes at the cost of some flicker.
 
     Returns one ChordEvent per chord segment (start time + chord label).
     """
@@ -136,99 +90,11 @@ def _normalize_madmom_label(label: str) -> str:
 
 # ── librosa fallback ──────────────────────────────────────────────────────────
 
-def _detect_with_librosa(
-    wav_path: str,
-    hop_seconds: float = 0.1,
-    smooth_frames: int = 15,
-    min_chord_duration: float = 0.8,
-) -> list[ChordEvent]:
-    """
-    Fallback chord detector using librosa:
-      1. HPSS — isolate harmonic layer, discard drums/transients
-      2. CQT chroma on harmonic signal
-      3. Median filter to smooth frame-level noise
-      4. Template matching (cosine similarity) against major/minor templates
-      5. Minimum duration gate — chords shorter than min_chord_duration are merged
-    """
-    # 22050 Hz is standard for chord detection and halves memory vs 44100 Hz originals.
-    # Cap at 2 minutes — chord progressions repeat, so we get full coverage without
-    # loading the entire song. Avoids OOM on Railway Hobby's limited RAM.
-    waveform, sr = librosa.load(wav_path, sr=22050, mono=True,
-                                duration=120.0)
-    hop_length = int(hop_seconds * sr)
-
-    # Skip HPSS — it duplicates the entire waveform in memory and the accuracy
-    # gain over raw CQT chroma is marginal for the librosa fallback path.
-    chroma = librosa.feature.chroma_cqt(y=waveform, sr=sr, hop_length=hop_length)
-    chroma_smooth = _median_filter(chroma, smooth_frames)
-
-    n_frames = chroma_smooth.shape[1]
-    frame_chords = [_best_template_match(chroma_smooth[:, i]) for i in range(n_frames)]
-
-    return _min_duration_gate(frame_chords, sr, hop_length, min_chord_duration)
-
-
-def _median_filter(chroma: np.ndarray, width: int) -> np.ndarray:
-    if width <= 1:
-        return chroma
-    half = width // 2
-    n = chroma.shape[1]
-    out = np.empty_like(chroma)
-    for i in range(n):
-        out[:, i] = np.median(chroma[:, max(0, i - half):min(n, i + half + 1)], axis=1)
-    return out
-
-
-def _best_template_match(chroma_vec: np.ndarray) -> str:
-    norm = np.linalg.norm(chroma_vec)
-    if norm < 1e-6:
-        return "N"
-    unit = chroma_vec / norm
-    maj_scores = MAJOR_TEMPLATES @ unit
-    min_scores = MINOR_TEMPLATES @ unit
-    bm = int(np.argmax(maj_scores))
-    bn = int(np.argmax(min_scores))
-    return NOTES[bm] if maj_scores[bm] >= min_scores[bn] else NOTES[bn] + "m"
-
-
-def _min_duration_gate(
-    frame_chords: list[str], sr: int, hop_length: int, min_duration: float
-) -> list[ChordEvent]:
-    if not frame_chords:
-        return []
-
-    spf = hop_length / sr  # seconds per frame
-    min_frames = int(min_duration / spf)
-
-    # Collapse identical consecutive frames into segments
-    segments: list[tuple[str, int]] = []
-    prev, start = frame_chords[0], 0
-    for i in range(1, len(frame_chords)):
-        if frame_chords[i] != prev:
-            segments.append((prev, start))
-            prev, start = frame_chords[i], i
-    segments.append((prev, start))
-
-    # Add sentinel to know segment lengths
-    end_frames = [segments[i + 1][1] for i in range(len(segments) - 1)] + [len(frame_chords)]
-
-    # Merge short segments into their predecessor
-    filtered: list[tuple[str, int]] = []
-    for (chord, start_f), end_f in zip(segments, end_frames):
-        if chord == "N":
-            continue
-        duration = end_f - start_f
-        if duration < min_frames and filtered:
-            pass  # keep predecessor, skip this short segment
-        else:
-            filtered.append((chord, start_f))
-
-    # Emit events only on actual chord changes
+def _detect_with_librosa(wav_path: str) -> list[ChordEvent]:
+    """Whole-song chroma + Viterbi decoding; consecutive duplicates are merged."""
+    chroma, times = compute_chroma(wav_path)
     events: list[ChordEvent] = []
-    last: str | None = None
-    for chord, start_f in filtered:
-        if chord != last:
-            events.append(ChordEvent(time=round(start_f * spf, 3), chord=chord))
-            last = chord
-
+    for seg in decode_free(chroma, times):
+        if not events or events[-1].chord != seg.chord:
+            events.append(ChordEvent(time=round(seg.start, 3), chord=seg.chord))
     return events

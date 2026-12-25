@@ -61,7 +61,7 @@ function groupIntoLines(words: AnnotatedWord[]): Line[] {
 }
 
 function getCurrentChord(chords: ChordEvent[], time: number): string {
-  let current = chords[0]?.chord ?? "—";
+  let current = "—";  // nothing before the first chord (intro)
   for (const e of chords) {
     if (e.time <= time) current = e.chord;
     else break;
@@ -76,6 +76,13 @@ function getCurrentLineIndex(lines: Line[], time: number): number {
     else break;
   }
   return idx;
+}
+
+// Sheet-to-recording shift as guitar advice: shapes as written + capo.
+function transposeHint(semitones: number): string | null {
+  if (!semitones) return null;
+  if (semitones <= 7) return `Recording is ${semitones} semitone${semitones > 1 ? "s" : ""} above the sheet: capo ${semitones}`;
+  return `Recording is ${12 - semitones} semitone${12 - semitones > 1 ? "s" : ""} below the sheet`;
 }
 
 function formatTime(s: number): string {
@@ -185,6 +192,9 @@ export default function Player({ audioUrl, result }: Props) {
               <p className="text-violet-500 text-xs mt-0.5 truncate">
                 {result.chord_set.join("  ·  ")}
               </p>
+            )}
+            {transposeHint(result.transpose) && (
+              <p className="text-amber-500 text-xs mt-0.5 truncate">{transposeHint(result.transpose)}</p>
             )}
           </div>
           {/* Current chord — prominent */}

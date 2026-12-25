@@ -18,6 +18,7 @@ from bs4 import BeautifulSoup
 
 from models.job import ChordEvent
 
+
 _HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -51,40 +52,6 @@ def lookup_chords_full(artist: str, title: str) -> dict | None:
     lyrics is the plain song text when the source provides it (e.g. lacuerda.net).
     """
     return _lookup(artist, title)
-
-
-def apply_web_chords(
-    audio_events: list[ChordEvent],
-    web_sequence: list[str],
-) -> list[ChordEvent]:
-    """
-    Use audio timing + web chord names to build accurate chord events.
-
-    Audio analysis is good at detecting WHEN chords change but not always WHAT
-    chord it is. Online chord charts have accurate names but no timestamps.
-    This function combines both: audio gives the timing, web gives the names.
-
-    The web sequence is cycled if the audio detects more changes than the
-    sequence has entries — this works well for songs with repeating progressions.
-
-    Consecutive duplicates are merged after cycling.
-    """
-    if not web_sequence or not audio_events:
-        return audio_events
-
-    n = len(web_sequence)
-    raw = [
-        ChordEvent(time=ev.time, chord=web_sequence[i % n])
-        for i, ev in enumerate(audio_events)
-    ]
-
-    # Merge consecutive identical chords created by the cycling
-    merged = [raw[0]]
-    for ev in raw[1:]:
-        if ev.chord != merged[-1].chord:
-            merged.append(ev)
-
-    return merged
 
 
 def constrain_chords_to_set(
@@ -523,10 +490,12 @@ def _parse_tab_block(block: str) -> list[tuple[str | None, str, bool]]:
 
         has_chords = bool(_UG_CHORD_TAG.search(line))
         clean      = _UG_CHORD_TAG.sub("", line).strip()
-        has_lyrics = bool(_REAL_WORD.search(clean))
+        # A leading section label ("[Intro] C G") is not lyrics
+        has_lyrics = bool(_REAL_WORD.search(re.sub(r'^\[[^\]]{1,25}\]', '', clean)))
 
         # Skip section labels like [Intro], [Verse 1], [Chorus], [Bridge]
-        if re.match(r'^\[.{1,25}\]$', clean):
+        # (but keep chords written on the same line, e.g. "[Intro] C G Am")
+        if not has_chords and re.match(r'^\[.{1,25}\]$', clean):
             i += 1
             continue
 
@@ -554,6 +523,11 @@ def _parse_tab_block(block: str) -> list[tuple[str | None, str, bool]]:
                         result.append((chord, word, k == 0))
                     i = j + 1
                     continue
+
+            # Chord-only line (intro, instrumental, outro): keep its chords with
+            # empty words so the aligner can place them between lyric lines.
+            for k, chord in enumerate(_UG_CHORD_TAG.findall(line)):
+                result.append((chord, "", k == 0))
 
         elif has_chords and has_lyrics:
             # Inline format: [ch]Am[/ch]word on the same line

@@ -15,7 +15,8 @@ from services.transcription import (
     transcribe_audio, words_from_lyrics, parse_lrc, build_events_from_ug_and_lrc,
 )
 from services.separation import separate_stems, stem_url
-from services.chord_lookup import lookup_chords_full, apply_web_chords, parse_ug_chord_sheet
+from services.chord_lookup import lookup_chords_full, parse_ug_chord_sheet
+from services.chord_alignment import align_sequence, compute_chroma, estimate_transposition
 from services.lyrics_lookup import fetch_lyrics, fetch_synced_lyrics
 from services.youtube import download_audio
 
@@ -64,6 +65,20 @@ def _mix_stems_for_chords(stem_paths: dict[str, str], job_id: str, fallback_wav:
     return str(out_path)
 
 
+def _align_web_sequence(sequence: list[str], audio_path: str) -> tuple[list[ChordEvent], int]:
+    """
+    Place an ordered web chord list on the audio (see services.chord_alignment).
+    Returns the chord events and the sheet-to-recording shift in semitones.
+    """
+    chroma, times = compute_chroma(audio_path)
+    shift = estimate_transposition(sequence, chroma)
+    events: list[ChordEvent] = []
+    for seg in align_sequence(sequence, chroma, times, shift):
+        if not events or events[-1].chord != seg.chord:
+            events.append(ChordEvent(time=round(seg.start, 3), chord=seg.chord))
+    return events, shift
+
+
 def _run_pipeline(job_id: str, upload_path: str, artist: str = "", title: str = "") -> None:
     """
     Full processing pipeline.
@@ -74,8 +89,9 @@ def _run_pipeline(job_id: str, upload_path: str, artist: str = "", title: str = 
       3. Whisper transcription            → last resort, only when no web text found
 
     Chords priority:
-      1. Web chord sequence (names) + madmom audio (timing boundaries)
-      2. Full madmom / librosa audio analysis (when no web data available)
+      1. UG sheet (chord on each word) + LRC lines, aligned to the audio
+      2. Web chord sequence (names in order), aligned to the audio
+      3. Full madmom / librosa audio analysis (when no web chords are found)
     """
     _jobs[job_id] = JobResponse(job_id=job_id, status=JobStatus.processing)
 
@@ -135,34 +151,31 @@ def _run_pipeline(job_id: str, upload_path: str, artist: str = "", title: str = 
                 print(f"[{job_id}] Stem separation unavailable ({exc}) — using full mix")
 
         vocals_path = stem_paths.get("vocals", wav_path)
+        transpose = 0  # semitones from the web sheet to the recording
 
         if raw_content and lrc_lyrics:
             print(f"[{job_id}] Best path: UG inline chords + LRC timing")
             ug_pairs = parse_ug_chord_sheet(raw_content)
-            words, chords = build_events_from_ug_and_lrc(ug_pairs, lrc_lyrics, duration)
+            words, chords, transpose = build_events_from_ug_and_lrc(
+                ug_pairs, lrc_lyrics, duration, chord_audio_path=wav_path,
+            )
 
         elif lrc_lyrics:
             words = parse_lrc(lrc_lyrics, duration)
+            chord_source = _mix_stems_for_chords(stem_paths, job_id, fallback_wav=wav_path)
             if web_sequence:
-                # Distribute web chord names evenly — no audio ML needed
-                print(f"[{job_id}] LRC path: synced lyrics + web chord names (no audio ML)")
-                step = duration / len(web_sequence) if web_sequence else 0.0
-                chords = [
-                    ChordEvent(time=round(i * step, 3), chord=c)
-                    for i, c in enumerate(web_sequence)
-                ]
+                print(f"[{job_id}] LRC path: synced lyrics + web chord names aligned to audio")
+                chords, transpose = _align_web_sequence(web_sequence, chord_source)
             else:
                 print(f"[{job_id}] LRC path: synced lyrics + audio chord detection")
-                chord_source = _mix_stems_for_chords(stem_paths, job_id, fallback_wav=wav_path)
                 chords = detect_chords(chord_source)
 
         else:
             # No synced lyrics — still need audio for chords
             chord_source = _mix_stems_for_chords(stem_paths, job_id, fallback_wav=wav_path)
             if web_sequence:
-                print(f"[{job_id}] Audio boundaries + web chord names")
-                audio_events = detect_chords(chord_source)
-                chords = apply_web_chords(audio_events, web_sequence)
+                print(f"[{job_id}] Web chord names aligned to audio")
+                chords, transpose = _align_web_sequence(web_sequence, chord_source)
             else:
                 print(f"[{job_id}] No web chords — full audio chord analysis")
                 chords = detect_chords(chord_source)
@@ -185,6 +198,7 @@ def _run_pipeline(job_id: str, upload_path: str, artist: str = "", title: str = 
             song=SongInfo(**song_info) if song_info else None,
             chord_set=sorted(chord_set) if chord_set else None,
             stems=stems_urls,
+            transpose=transpose,
         )
 
         # Persist result to disk so it survives a server restart

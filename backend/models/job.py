@@ -40,6 +40,9 @@ class JobResult(BaseModel):
     song: SongInfo | None = None          # identified song info, if found
     chord_set: list[str] | None = None   # unique chords used in the song
     stems: dict[str, str] | None = None  # stem_name → URL
+    # Semitones from the web chord sheet to the recording (e.g. 2 = capo 2 shapes).
+    # Chord names stay as written on the sheet.
+    transpose: int = 0
 
 
 class JobResponse(BaseModel):
